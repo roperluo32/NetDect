@@ -10,6 +10,7 @@ pub mod probe;
 pub mod providers;
 pub mod report;
 mod tray;
+mod updater;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -405,6 +406,7 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| tray::show_main(app)))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec![AUTOSTART_FLAG])))
         .setup(|app| {
             let cfg_dir = app.path().app_config_dir()?;
@@ -428,16 +430,18 @@ pub fn run() {
             app.manage(handles);
 
             let autostarted = std::env::args().any(|a| a == AUTOSTART_FLAG);
+            let resumed = updater::take_resume_marker(app.handle());
             let gcfg = cfg.lock().unwrap().guard.clone();
-            if !autostarted {
+            if !autostarted && !resumed {
                 tray::show_main(app.handle());
             }
-            if gcfg.start_on_launch || (autostarted && gcfg.autostart) {
+            if resumed || gcfg.start_on_launch || (autostarted && gcfg.autostart) {
                 if let Err(e) = guard.start() {
                     let _ = app.notification().builder().title("NetDect：无法开启守护").body(&e).show();
                     tray::show_main(app.handle());
                 }
             }
+            updater::spawn_auto(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {

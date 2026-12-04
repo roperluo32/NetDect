@@ -1,6 +1,6 @@
 [package]
 name = "netdect"
-version = "0.1.0"
+version = "0.1.1"
 description = "Detect whether AI app traffic leaves through the selected egress"
 edition = "2021"
 
@@ -29,6 +29,7 @@ keyring = { version = "3", features = ["apple-native", "windows-native"] }
 sysinfo = "0.33"
 ipnet = "2"
 url = "2"
+tauri-plugin-updater = "2"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

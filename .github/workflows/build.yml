@@ -42,6 +42,8 @@ jobs:
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
           releaseName: NetDect ${{ github.ref_name }}
@@ -56,6 +58,8 @@ jobs:
             ```
             xattr -cr /Applications/NetDect.app
             ```
+
+            已安装 0.1.1 及以上版本的会自动更新（启动 30 秒后及每 6 小时检查一次，托盘菜单「检查更新」可手动触发）。
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

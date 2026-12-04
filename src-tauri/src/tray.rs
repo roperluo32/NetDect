@@ -76,9 +76,10 @@ pub fn build(app: &AppHandle) -> tauri::Result<TrayHandles> {
     let show = MenuItem::with_id(app, "show", "显示 NetDect", true, None::<&str>)?;
     let toggle = MenuItem::with_id(app, "toggle", "开启守护", true, None::<&str>)?;
     let verify = MenuItem::with_id(app, "verify", "立即复核出口", false, None::<&str>)?;
+    let update = MenuItem::with_id(app, "update", "检查更新", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&show, &toggle, &verify, &sep, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &toggle, &verify, &sep, &update, &quit])?;
 
     let tray = TrayIconBuilder::with_id(TRAY_ID)
         .icon(status_icon("off"))
@@ -89,6 +90,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<TrayHandles> {
             "show" => show_main(app),
             "toggle" => crate::toggle_guard(app),
             "verify" => crate::guard_of(app).verify_now(),
+            "update" => crate::updater::check_now(app.clone()),
             "quit" => {
                 crate::guard_of(app).stop();
                 app.exit(0);
