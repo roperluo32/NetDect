@@ -102,7 +102,8 @@ pub struct GuardSnapshot {
 pub trait GuardHooks: Send + Sync + 'static {
     fn status(&self, status: &GuardStatus);
     fn event(&self, event: &GuardEvent);
-    fn notify(&self, title: &str, body: &str);
+    /// `alert` marks a problem: the UI should also come to the foreground.
+    fn notify(&self, title: &str, body: &str, alert: bool);
 }
 
 struct AppMatcher {
@@ -526,7 +527,7 @@ impl Shared {
         *slot = (*slot as i64 + delta).max(0) as u64;
     }
 
-    fn notify(&self, key: &str, title: &str, body: &str) {
+    fn notify(&self, key: &str, title: &str, body: &str, alert: bool) {
         if !self.config.lock().unwrap().guard.notify {
             return;
         }
@@ -542,7 +543,7 @@ impl Shared {
             g.last_notify.insert(key.to_string(), now);
             g.last_any_notify = Some(now);
         }
-        self.hooks.notify(title, body);
+        self.hooks.notify(title, body, alert);
     }
 }
 
@@ -651,7 +652,7 @@ async fn poll_connections(sh: &Arc<Shared>, st: &mut LoopState) {
                     g.status.engine_error = Some(e.clone());
                 }
                 sh.push_system("leak", format!("代理软件 API 无响应，守护看不到实时连接：{e}"));
-                sh.notify("engine", "NetDect：守护中断", "代理软件 API 无响应，无法确认流量出口。代理软件可能已退出。");
+                sh.notify("engine", "NetDect：守护中断", "代理软件 API 无响应，无法确认流量出口。代理软件可能已退出。", true);
             }
             return;
         }
@@ -727,6 +728,7 @@ fn notify_leak(sh: &Shared, m: &AppMatcher, c: &Conn, node: &str) {
         &format!("leak|{}|{}|{}", m.id, c.process, node),
         "NetDect：发现流量没走目标出口",
         &format!("{who} → {target}，经 {node}"),
+        true,
     );
 }
 
@@ -751,7 +753,7 @@ async fn check_node(sh: Arc<Shared>, node: String, host: String) {
                 format!("按需实测：节点 {probed_node} 的出口是 {}（{}），{}", t.ip, t.loc, if ok { "与目标一致" } else { "不是目标出口" }),
             );
             if !ok {
-                sh.notify(&format!("node|{probed_node}"), "NetDect：节点出口不对", &format!("节点 {probed_node} 的出口是 {}", t.ip));
+                sh.notify(&format!("node|{probed_node}"), "NetDect：节点出口不对", &format!("节点 {probed_node} 的出口是 {}", t.ip), true);
             }
         }
         _ => {
@@ -899,7 +901,7 @@ async fn verify(sh: Arc<Shared>, reason: VerifyReason) {
     };
     for p in &new_problems {
         sh.push_system("leak", format!("环境异常：{p}"));
-        sh.notify(&format!("env|{p}"), "NetDect：环境异常", p);
+        sh.notify(&format!("env|{p}"), "NetDect：环境异常", p, true);
     }
 
     if sh.inner.lock().unwrap().engine.is_none() {
@@ -987,15 +989,15 @@ async fn verify(sh: Arc<Shared>, reason: VerifyReason) {
     match (ok, &reason) {
         (Some(false), _) => {
             sh.push_system("leak", format!("出口复核失败：{note}"));
-            sh.notify("verify", "NetDect：出口复核失败", &note);
+            sh.notify("verify", "NetDect：出口复核失败", &note, true);
         }
         (Some(true), VerifyReason::AppStart(app)) => {
             sh.push_system("ok", format!("{app} 启动后复核通过：{note}"));
-            sh.notify(&format!("appstart|{app}|{}", now_secs()), &format!("NetDect：{app} 出口正常"), &note);
+            sh.notify(&format!("appstart|{app}|{}", now_secs()), &format!("NetDect：{app} 出口正常"), &note, false);
         }
         (Some(true), _) if prev_ok == Some(false) => {
             sh.push_system("ok", format!("出口已恢复正常：{note}"));
-            sh.notify("verify-ok", "NetDect：出口已恢复", &note);
+            sh.notify("verify-ok", "NetDect：出口已恢复", &note, false);
         }
         (Some(true), VerifyReason::Start | VerifyReason::Manual) => sh.push_system("ok", format!("出口复核通过：{note}")),
         (None, _) => sh.push_system("unverified", format!("出口复核没有结论：{note}")),

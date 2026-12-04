@@ -336,8 +336,12 @@ impl GuardHooks for TauriHooks {
         let _ = self.app.emit("guard-event", event);
     }
 
-    fn notify(&self, title: &str, body: &str) {
+    fn notify(&self, title: &str, body: &str, alert: bool) {
         let _ = self.app.notification().builder().title(title).body(body).show();
+        if alert {
+            tray::bring_to_front(&self.app);
+            let _ = self.app.emit("guard-alert", ());
+        }
     }
 }
 

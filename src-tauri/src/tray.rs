@@ -58,6 +58,20 @@ pub fn show_main(app: &AppHandle) {
     }
 }
 
+/// Raises the main window above other apps even when another app has focus.
+/// Windows refuses plain focus requests from background processes, so the
+/// window briefly goes always-on-top to get in front.
+pub fn bring_to_front(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_always_on_top(true);
+        let _ = w.set_focus();
+        let _ = w.request_user_attention(Some(tauri::UserAttentionType::Critical));
+        let _ = w.set_always_on_top(false);
+    }
+}
+
 pub fn build(app: &AppHandle) -> tauri::Result<TrayHandles> {
     let show = MenuItem::with_id(app, "show", "显示 NetDect", true, None::<&str>)?;
     let toggle = MenuItem::with_id(app, "toggle", "开启守护", true, None::<&str>)?;

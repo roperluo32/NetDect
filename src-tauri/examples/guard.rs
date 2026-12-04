@@ -19,8 +19,8 @@ impl GuardHooks for Print {
             e.level, e.app_name, e.process, e.host, e.dst, e.rule, chain, e.note
         );
     }
-    fn notify(&self, title: &str, body: &str) {
-        println!("[notify] {title} — {body}");
+    fn notify(&self, title: &str, body: &str, alert: bool) {
+        println!("[{}] {title} — {body}", if alert { "alert" } else { "notify" });
     }
 }
 

@@ -36,6 +36,7 @@ export const api = {
   saveGuardSettings: (settings: GuardCfg) => invoke<StateView>("save_guard_settings", { settings }),
   onGuardStatus: (cb: (s: GuardStatus) => void): Promise<UnlistenFn> => listen<GuardStatus>("guard-status", (e) => cb(e.payload)),
   onGuardEvent: (cb: (ev: GuardEvent) => void): Promise<UnlistenFn> => listen<GuardEvent>("guard-event", (e) => cb(e.payload)),
+  onGuardAlert: (cb: () => void): Promise<UnlistenFn> => listen("guard-alert", () => cb()),
 };
 
 /** Splits `host:port:user:pass`; only the first three colons separate fields. */

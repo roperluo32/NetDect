@@ -142,7 +142,7 @@ export default function SettingsDialog({ state, onClose, onSave }: Props) {
             </label>
           </div>
           <span className="hint">轮询越快越不容易漏掉短连接；复核每次会实际访问几个所选应用的域名。</span>
-          {flag("notify", "发现泄漏或出口异常时弹出系统通知")}
+          {flag("notify", "发现泄漏或出口异常时弹出系统通知，并把 NetDect 窗口切到前台")}
           {flag("verify_on_app_start", "所选应用启动时立即复核出口并通知结果")}
           {flag("close_to_tray", "守护开启时，关闭窗口改为最小化到托盘")}
           {flag("start_on_launch", "打开 NetDect 时自动开启守护")}

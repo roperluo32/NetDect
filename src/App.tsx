@@ -74,6 +74,7 @@ export default function App() {
         eventsRef.current.set(e.seq, e);
         flushEvents();
       }),
+      api.onGuardAlert(() => setTab("guard")),
     ];
     return () => {
       unlisteners.forEach((u) => u.then((f) => f()));
