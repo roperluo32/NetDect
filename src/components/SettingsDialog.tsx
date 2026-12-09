@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api, errorText } from "../api";
-import type { EngineCfg, GuardCfg, ProbeCfg, StateView } from "../types";
+import type { EngineCfg, GuardCfg, ProbeCfg, StateView, UpdateInfo, UpdateProgress } from "../types";
 
 interface Props {
   state: StateView;
@@ -177,6 +177,7 @@ export default function SettingsDialog({ state, onClose, onSave }: Props) {
           {flag("close_to_tray", "守护开启时，关闭窗口改为最小化到托盘")}
           {flag("start_on_launch", "打开 NetDect 时自动开启守护")}
           {flag("autostart", "开机自动启动 NetDect（后台运行并开启守护）")}
+          <UpdateSection />
           <span className="hint">配置文件：{state.config_path}</span>
         </div>
         <div className="modal-foot">
@@ -189,5 +190,132 @@ export default function SettingsDialog({ state, onClose, onSave }: Props) {
         </div>
       </div>
     </div>
+  );
+}
+
+type UpdatePhase =
+  | { kind: "idle" }
+  | { kind: "checking" }
+  | { kind: "latest" }
+  | { kind: "error"; message: string }
+  | { kind: "available"; info: UpdateInfo }
+  | { kind: "downloading"; version: string; downloaded: number; total: number | null };
+
+function previewNotes(notes: string): string {
+  const lines = notes.replace(/\s+$/, "").split(/\r?\n/);
+  if (lines.length <= 6) return lines.join("\n");
+  return `${lines.slice(0, 6).join("\n")}\n…`;
+}
+
+function downloadLabel(downloaded: number, total: number | null): string {
+  if (!total) return "正在下载…";
+  const pct = Math.min(100, Math.floor((downloaded / total) * 100));
+  return `正在下载…（${pct}%）`;
+}
+
+function UpdateSection() {
+  const [current, setCurrent] = useState("");
+  const [phase, setPhase] = useState<UpdatePhase>({ kind: "idle" });
+
+  useEffect(() => {
+    let cancel = false;
+    let unlisten: (() => void) | undefined;
+    api
+      .updateStatus()
+      .then((snap) => {
+        if (cancel) return;
+        setCurrent(snap.current);
+        if (snap.installing) {
+          setPhase({
+            kind: "downloading",
+            version: snap.available?.version ?? "",
+            downloaded: 0,
+            total: null,
+          });
+        } else if (snap.available) {
+          setPhase({ kind: "available", info: snap.available });
+        }
+      })
+      .catch((e) => {
+        if (!cancel) setPhase({ kind: "error", message: errorText(e) });
+      });
+    api.onUpdateProgress((p: UpdateProgress) => {
+      if (cancel) return;
+      setPhase((prev) => {
+        if (prev.kind === "error" || prev.kind === "latest") return prev;
+        const version = prev.kind === "available" ? prev.info.version : prev.kind === "downloading" ? prev.version : "";
+        return { kind: "downloading", version, downloaded: p.downloaded, total: p.total };
+      });
+    }).then((stop) => {
+      if (cancel) stop();
+      else unlisten = stop;
+    });
+    return () => {
+      cancel = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const check = async () => {
+    setPhase({ kind: "checking" });
+    try {
+      const result = await api.checkUpdate();
+      setCurrent(result.current);
+      setPhase(result.available ? { kind: "available", info: result.available } : { kind: "latest" });
+    } catch (e) {
+      setPhase({ kind: "error", message: errorText(e) });
+    }
+  };
+
+  const install = async () => {
+    if (phase.kind !== "available") return;
+    const info = phase.info;
+    setPhase({ kind: "downloading", version: info.version, downloaded: 0, total: null });
+    try {
+      await api.installUpdate();
+    } catch (e) {
+      const message = errorText(e);
+      if (message === "正在更新") {
+        setPhase({ kind: "downloading", version: info.version, downloaded: 0, total: null });
+        return;
+      }
+      if (message === "已是最新版本") {
+        setPhase({ kind: "latest" });
+        return;
+      }
+      setPhase({ kind: "error", message });
+    }
+  };
+
+  const busy = phase.kind === "checking" || phase.kind === "downloading";
+  const offering = phase.kind === "available" || phase.kind === "downloading";
+  const notes = phase.kind === "available" ? phase.info.notes : null;
+
+  return (
+    <>
+      <div className="settings-section">版本与更新</div>
+      <span>当前版本 {current || "…"}</span>
+      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+        {offering ? (
+          <button className="btn small" disabled={phase.kind === "downloading"} onClick={install}>
+            {phase.kind === "downloading" ? downloadLabel(phase.downloaded, phase.total) : "立即更新"}
+          </button>
+        ) : (
+          <button className="btn small" disabled={busy} onClick={check}>
+            {phase.kind === "checking" ? "正在检查…" : "检查更新"}
+          </button>
+        )}
+        {phase.kind === "available" && <span>发现新版本 {phase.info.version}</span>}
+        {phase.kind === "downloading" && phase.version && <span>发现新版本 {phase.version}</span>}
+        {phase.kind === "latest" && <span className="ok-text">已是最新版本</span>}
+        {phase.kind === "error" && <span className="err-text">{phase.message}</span>}
+      </div>
+      {notes && (
+        <details>
+          <summary className="update-notes-toggle">更新说明</summary>
+          <pre className="update-notes">{previewNotes(notes)}</pre>
+        </details>
+      )}
+    </>
   );
 }

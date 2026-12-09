@@ -12,6 +12,9 @@ import type {
   Report,
   StateView,
   AlertItem,
+  UpdateCheck,
+  UpdateProgress,
+  UpdateStatus,
 } from "./types";
 
 export const api = {
@@ -43,6 +46,12 @@ export const api = {
   onGuardStatus: (cb: (s: GuardStatus) => void): Promise<UnlistenFn> => listen<GuardStatus>("guard-status", (e) => cb(e.payload)),
   onGuardEvent: (cb: (ev: GuardEvent) => void): Promise<UnlistenFn> => listen<GuardEvent>("guard-event", (e) => cb(e.payload)),
   onGuardAlert: (cb: () => void): Promise<UnlistenFn> => listen("guard-alert", () => cb()),
+
+  updateStatus: () => invoke<UpdateStatus>("update_status"),
+  checkUpdate: () => invoke<UpdateCheck>("check_update"),
+  installUpdate: () => invoke<void>("install_update"),
+  onUpdateProgress: (cb: (p: UpdateProgress) => void): Promise<UnlistenFn> =>
+    listen<UpdateProgress>("update-progress", (e) => cb(e.payload)),
 };
 
 /** Splits `host:port:user:pass`; only the first three colons separate fields. */

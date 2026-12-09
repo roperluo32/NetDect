@@ -508,6 +508,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec![AUTOSTART_FLAG])))
         .setup(|app| {
+            app.manage(updater::UpdateStore::default());
             let cfg_dir = app.path().app_config_dir()?;
             let data_dir = app.path().app_data_dir()?;
             let config_path = config::config_file(&cfg_dir);
@@ -580,7 +581,10 @@ pub fn run() {
             set_auto_kill_apps,
             send_test_notification,
             alert_list,
-            alert_kill
+            alert_kill,
+            updater::check_update,
+            updater::install_update,
+            updater::update_status
         ])
         .run(tauri::generate_context!())
         .expect("error while running NetDect");

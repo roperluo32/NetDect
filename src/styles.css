@@ -62,6 +62,8 @@ button, input, select { font: inherit; color: inherit; }
 .guard-pill.fail { background: var(--fail-soft); color: var(--fail); border-color: transparent; }
 
 .settings-section { font-weight: 600; margin-top: 6px; padding-top: 10px; border-top: 1px solid var(--line); }
+.update-notes { margin: 4px 0 0; white-space: pre-wrap; font-family: inherit; font-size: 12px; color: var(--muted); }
+.update-notes-toggle { font-size: 12px; color: var(--muted); cursor: pointer; }
 .check-row { display: flex; gap: 6px; align-items: center; }
 
 .panel {

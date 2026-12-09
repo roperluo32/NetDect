@@ -188,6 +188,26 @@ export interface Progress {
   item: ItemResult | null;
 }
 
+export interface UpdateInfo {
+  version: string;
+  notes: string | null;
+  date: string | null;
+}
+
+export interface UpdateCheck {
+  current: string;
+  available: UpdateInfo | null;
+}
+
+export interface UpdateStatus extends UpdateCheck {
+  installing: boolean;
+}
+
+export interface UpdateProgress {
+  downloaded: number;
+  total: number | null;
+}
+
 export interface ExitInput {
   id?: string;
   name: string;
