@@ -145,6 +145,7 @@ export default function App() {
           state={state}
           disabled={running}
           onChange={(ids) => apply(api.setSelectedApps(ids))}
+          onAutoKill={(ids) => apply(api.setAutoKill(ids))}
           onUpdate={() => apply(api.updateProviders())}
         />
         <div className="right">

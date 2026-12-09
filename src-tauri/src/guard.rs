@@ -11,9 +11,11 @@ use ipnet::IpNet;
 use serde::Serialize;
 use tokio::sync::Notify;
 
+use crate::alert::AlertItem;
 use crate::checker::{self, Report};
 use crate::config::{now_secs, AppConfig};
 use crate::engine::{self, Conn, Engine};
+use crate::kill::{self, AppKill, KillOutcome, KillSpec};
 use crate::providers::ProviderDb;
 
 const MAX_EVENTS: usize = 1000;
@@ -102,10 +104,13 @@ pub struct GuardSnapshot {
 pub trait GuardHooks: Send + Sync + 'static {
     fn status(&self, status: &GuardStatus);
     fn event(&self, event: &GuardEvent);
-    /// `alert` marks a problem: the UI should also come to the foreground.
+    /// `alert` marks a problem. The alert window is delivered separately via [`GuardHooks::alert`].
     fn notify(&self, title: &str, body: &str, alert: bool);
+    /// Row appended to the always-on-top alert window.
+    fn alert(&self, _item: &AlertItem) {}
 }
 
+#[derive(Clone)]
 struct AppMatcher {
     id: String,
     name: String,
@@ -214,8 +219,27 @@ fn is_local(c: &Conn) -> bool {
 
 /// Probes launched by NetDect itself (checker endpoints and renamed process probes).
 fn is_own(c: &Conn, own_exe: &str) -> bool {
-    let path = c.process_path.to_lowercase();
-    path.contains("netdect-probe") || (!own_exe.is_empty() && path == own_exe)
+    let path = kill::norm_path(&c.process_path);
+    path.contains("netdect-probe") || (!own_exe.is_empty() && path == kill::norm_path(own_exe))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockEvent {
+    VerifyFailed,
+    EngineDown,
+    VerifyPassed,
+    EnvProblem,
+    Unverified,
+}
+
+/// Lockdown stays up after a failed verify or a dead engine until a verify passes.
+/// Environment problems and an inconclusive verify neither enter nor leave it.
+fn next_lockdown(current: bool, event: LockEvent) -> bool {
+    match event {
+        LockEvent::VerifyFailed | LockEvent::EngineDown => true,
+        LockEvent::VerifyPassed => false,
+        LockEvent::EnvProblem | LockEvent::Unverified => current,
+    }
 }
 
 fn display_chain(c: &Conn) -> Vec<String> {
@@ -253,6 +277,10 @@ struct Inner {
     pending_nodes: HashSet<String>,
     off_target: Vec<String>,
     emitted: Option<GuardStatus>,
+    lockdown: bool,
+    auto_matchers: Arc<Vec<AppMatcher>>,
+    auto_matcher_ids: Vec<String>,
+    reported_pids: HashSet<u32>,
 }
 
 struct Shared {
@@ -264,6 +292,7 @@ struct Shared {
     config: Arc<Mutex<AppConfig>>,
     providers: Arc<Mutex<ProviderDb>>,
     own_exe: String,
+    kill_mu: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -280,7 +309,7 @@ enum VerifyReason {
 
 impl Guard {
     pub fn new(config: Arc<Mutex<AppConfig>>, providers: Arc<Mutex<ProviderDb>>, hooks: Arc<dyn GuardHooks>) -> Self {
-        let own_exe = std::env::current_exe().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let own_exe = std::env::current_exe().map(|p| kill::norm_path(&p.to_string_lossy())).unwrap_or_default();
         let mut status = GuardStatus::default();
         refresh_state(&mut status);
         Guard {
@@ -298,6 +327,10 @@ impl Guard {
                     pending_nodes: HashSet::new(),
                     off_target: Vec::new(),
                     emitted: None,
+                    lockdown: false,
+                    auto_matchers: Arc::new(Vec::new()),
+                    auto_matcher_ids: Vec::new(),
+                    reported_pids: HashSet::new(),
                 }),
                 generation: AtomicU64::new(0),
                 verifying: AtomicBool::new(false),
@@ -306,6 +339,7 @@ impl Guard {
                 config,
                 providers,
                 own_exe,
+                kill_mu: tokio::sync::Mutex::new(()),
             }),
         }
     }
@@ -423,6 +457,30 @@ impl Guard {
         drop(g);
         self.sh.publish();
     }
+
+    /// Manual stop from the check-result alert. Disconnects the app, then kills its process tree.
+    pub async fn kill_app(&self, app_id: &str) -> Vec<KillOutcome> {
+        let cfg = self.sh.config.lock().unwrap().clone();
+        let db = self.sh.providers.lock().unwrap().clone();
+        let name = db.get(app_id).map(|p| p.name.clone()).unwrap_or_else(|| app_id.to_string());
+        let mut one = cfg;
+        one.selected_apps = vec![app_id.to_string()];
+        let matchers = tokio::task::spawn_blocking(move || build_matchers(&one, &db)).await.unwrap_or_default();
+        let grouped = stop_apps(&self.sh, &matchers, false).await;
+        let kills = flat_kills(&grouped);
+        if kills.is_empty() {
+            self.sh.push(GuardEvent {
+                level: "system".into(),
+                app: app_id.into(),
+                app_name: name,
+                note: "没有找到该应用正在运行的进程".into(),
+                ..Default::default()
+            });
+        } else {
+            record_kills(&self.sh, app_id, &name, &kills);
+        }
+        kills
+    }
 }
 
 fn target_of(cfg: &AppConfig) -> Result<(String, String), String> {
@@ -528,6 +586,16 @@ impl Shared {
     }
 
     fn notify(&self, key: &str, title: &str, body: &str, alert: bool) {
+        if alert {
+            self.raise(
+                key,
+                title,
+                body,
+                AlertItem { app_name: title.to_string(), reason: body.to_string(), ..Default::default() },
+                false,
+            );
+            return;
+        }
         if !self.config.lock().unwrap().guard.notify {
             return;
         }
@@ -543,7 +611,50 @@ impl Shared {
             g.last_notify.insert(key.to_string(), now);
             g.last_any_notify = Some(now);
         }
-        self.hooks.notify(title, body, alert);
+        self.hooks.notify(title, body, false);
+    }
+
+    /// `(system notification, alert window)` after the usual cooldowns.
+    /// The window is not held back by the 3-second global gap, so different alerts still stack.
+    fn gate(&self, key: &str) -> (bool, bool) {
+        let notify_on = self.config.lock().unwrap().guard.notify;
+        let now = Instant::now();
+        let mut g = self.inner.lock().unwrap();
+        let same = g.last_notify.get(key).is_some_and(|t| now.duration_since(*t) < NOTIFY_SAME_KEY);
+        let any = g.last_any_notify.is_some_and(|t| now.duration_since(t) < NOTIFY_ANY);
+        if !same {
+            g.last_notify.insert(key.to_string(), now);
+        }
+        let os = notify_on && !same && !any;
+        if os {
+            g.last_any_notify = Some(now);
+        }
+        (os, !same)
+    }
+
+    fn raise(&self, key: &str, title: &str, body: &str, item: AlertItem, force_window: bool) {
+        let (os, window) = self.gate(key);
+        if os {
+            self.hooks.notify(title, body, true);
+        }
+        if window || force_window {
+            self.hooks.alert(&item);
+        }
+    }
+
+    fn lockdown(&self) -> bool {
+        self.inner.lock().unwrap().lockdown
+    }
+
+    fn set_lockdown(&self, on: bool) {
+        let mut g = self.inner.lock().unwrap();
+        if g.lockdown == on {
+            return;
+        }
+        g.lockdown = on;
+        if !on {
+            g.reported_pids.clear();
+        }
     }
 }
 
@@ -591,8 +702,9 @@ async fn run_loop(sh: Arc<Shared>, gen: u64) {
         }
         poll_connections(&sh, &mut st).await;
         let now = Instant::now();
+        let scan_gap = if sh.lockdown() { Duration::from_secs(1) } else { PROCESS_SCAN };
         if now >= next_scan {
-            next_scan = now + PROCESS_SCAN;
+            next_scan = now + scan_gap;
             scan_processes(&sh, &mut st).await;
         }
         if now >= next_verify {
@@ -635,6 +747,10 @@ async fn poll_connections(sh: &Arc<Shared>, st: &mut LoopState) {
             st.last_reconnect = Some(Instant::now());
             if connect_engine(sh).await {
                 sh.push_system("system", "已连接代理软件 API，开始监视实时连接".into());
+                if sh.lockdown() {
+                    let sh2 = sh.clone();
+                    tauri::async_runtime::spawn(async move { verify(sh2, VerifyReason::Timer).await });
+                }
             }
         }
         return;
@@ -645,14 +761,29 @@ async fn poll_connections(sh: &Arc<Shared>, st: &mut LoopState) {
         Err(e) => {
             st.engine_fails += 1;
             if st.engine_fails == ENGINE_FAILS_BEFORE_ALERT {
+                let was = sh.lockdown();
+                sh.set_lockdown(next_lockdown(was, LockEvent::EngineDown));
+                let matchers = auto_matchers(sh).await;
+                let grouped = stop_apps(sh, &matchers, false).await;
+                for g in &grouped {
+                    record_kills(sh, &g.app, &g.app_name, &g.outcomes);
+                }
+                let kills = flat_kills(&grouped);
                 {
                     let mut g = sh.inner.lock().unwrap();
                     g.engine = None;
                     g.status.engine = None;
                     g.status.engine_error = Some(e.clone());
                 }
+                let body = "代理软件 API 无响应，无法确认流量出口。代理软件可能已退出。";
                 sh.push_system("leak", format!("代理软件 API 无响应，守护看不到实时连接：{e}"));
-                sh.notify("engine", "NetDect：守护中断", "代理软件 API 无响应，无法确认流量出口。代理软件可能已退出。", true);
+                sh.raise(
+                    "engine",
+                    "NetDect：守护中断",
+                    body,
+                    AlertItem { app_name: "守护".into(), reason: body.into(), kills, ..Default::default() },
+                    true,
+                );
             }
             return;
         }
@@ -684,7 +815,7 @@ async fn poll_connections(sh: &Arc<Shared>, st: &mut LoopState) {
                 sh.update_event(prev.seq, level, note.clone());
                 prev.level = level;
                 if level == "leak" {
-                    notify_leak(sh, m, c, &node);
+                    handle_leak(sh, m, c, &node, &note).await;
                 }
             }
             continue;
@@ -704,12 +835,12 @@ async fn poll_connections(sh: &Arc<Shared>, st: &mut LoopState) {
             rule,
             chain: display_chain(c),
             node: node.clone(),
-            note,
+            note: note.clone(),
             ..Default::default()
         });
         st.seen.insert(c.id.clone(), Seen { seq, level });
         if level == "leak" {
-            notify_leak(sh, m, c, &node);
+            handle_leak(sh, m, c, &node, &note).await;
         } else if level == "unverified" && !host.is_empty() && verified {
             let first = sh.inner.lock().unwrap().pending_nodes.insert(node.clone());
             if first {
@@ -721,14 +852,35 @@ async fn poll_connections(sh: &Arc<Shared>, st: &mut LoopState) {
     sh.inner.lock().unwrap().status.active = active;
 }
 
-fn notify_leak(sh: &Shared, m: &AppMatcher, c: &Conn, node: &str) {
+async fn handle_leak(sh: &Shared, m: &AppMatcher, c: &Conn, node: &str, note: &str) {
+    let enabled = sh.config.lock().unwrap().auto_kill_apps.iter().any(|id| id == &m.id);
+    let mut kills = Vec::new();
+    let mut fresh = false;
+    if enabled {
+        let before = sh.inner.lock().unwrap().reported_pids.clone();
+        let grouped = stop_apps(sh, std::slice::from_ref(m), false).await;
+        kills = flat_kills(&grouped);
+        fresh = kills.iter().any(|k| !before.contains(&k.pid));
+        record_kills(sh, &m.id, &m.name, &kills);
+    }
     let who = if c.process.is_empty() { m.name.clone() } else { format!("{}（{}）", m.name, c.process) };
-    let target = if c.domain().is_empty() { c.dst_ip.as_str() } else { c.domain() };
-    sh.notify(
+    let target = if c.domain().is_empty() { c.dst_ip.clone() } else { c.domain().to_string() };
+    let reason = if note.is_empty() { "连接没有走目标出口".into() } else { note.to_string() };
+    sh.raise(
         &format!("leak|{}|{}|{}", m.id, c.process, node),
         "NetDect：发现流量没走目标出口",
         &format!("{who} → {target}，经 {node}"),
-        true,
+        AlertItem {
+            app: m.id.clone(),
+            app_name: m.name.clone(),
+            process: c.process.clone(),
+            target,
+            node: node.to_string(),
+            reason,
+            kills,
+            ..Default::default()
+        },
+        fresh,
     );
 }
 
@@ -753,7 +905,14 @@ async fn check_node(sh: Arc<Shared>, node: String, host: String) {
                 format!("按需实测：节点 {probed_node} 的出口是 {}（{}），{}", t.ip, t.loc, if ok { "与目标一致" } else { "不是目标出口" }),
             );
             if !ok {
-                sh.notify(&format!("node|{probed_node}"), "NetDect：节点出口不对", &format!("节点 {probed_node} 的出口是 {}", t.ip), true);
+                let body = format!("节点 {probed_node} 的出口是 {}", t.ip);
+                sh.raise(
+                    &format!("node|{probed_node}"),
+                    "NetDect：节点出口不对",
+                    &body,
+                    AlertItem { app_name: "节点".into(), target: host.clone(), node: probed_node.clone(), reason: body.clone(), ..Default::default() },
+                    false,
+                );
             }
         }
         _ => {
@@ -826,6 +985,120 @@ async fn scan_processes(sh: &Arc<Shared>, st: &mut LoopState) {
             tauri::async_runtime::spawn(async move { verify(sh2, VerifyReason::AppStart(name)).await });
         }
     }
+    if sh.lockdown() {
+        let matchers = auto_matchers(sh).await;
+        let grouped = stop_apps(sh, &matchers, true).await;
+        if grouped.iter().any(|g| !g.outcomes.is_empty()) {
+            for g in &grouped {
+                record_kills(sh, &g.app, &g.app_name, &g.outcomes);
+            }
+            let names: Vec<String> = grouped.iter().map(|g| g.app_name.clone()).collect();
+            sh.hooks.alert(&AlertItem {
+                app_name: names.join("、"),
+                reason: "出口仍异常，已结束新出现的进程".into(),
+                kills: flat_kills(&grouped),
+                ..Default::default()
+            });
+        }
+    }
+}
+
+fn specs_of(matchers: &[AppMatcher]) -> Vec<KillSpec> {
+    matchers
+        .iter()
+        .map(|m| KillSpec { app: m.id.clone(), app_name: m.name.clone(), names: m.names.clone(), roots: m.roots.clone() })
+        .collect()
+}
+
+fn same_ids(a: &[String], b: &[String]) -> bool {
+    let mut a = a.to_vec();
+    let mut b = b.to_vec();
+    a.sort();
+    b.sort();
+    a == b
+}
+
+async fn auto_matchers(sh: &Shared) -> Vec<AppMatcher> {
+    let cfg = sh.config.lock().unwrap().clone();
+    let ids = cfg.auto_kill_apps.clone();
+    {
+        let g = sh.inner.lock().unwrap();
+        if same_ids(&g.auto_matcher_ids, &ids) {
+            return (*g.auto_matchers).clone();
+        }
+    }
+    let db = sh.providers.lock().unwrap().clone();
+    let built = tokio::task::spawn_blocking(move || {
+        let mut c = cfg;
+        c.selected_apps = ids.clone();
+        (ids, build_matchers(&c, &db))
+    })
+    .await;
+    let Ok((ids, matchers)) = built else { return Vec::new() };
+    let stored = matchers.clone();
+    let mut g = sh.inner.lock().unwrap();
+    g.auto_matcher_ids = ids;
+    g.auto_matchers = Arc::new(stored);
+    matchers
+}
+
+async fn disconnect_matchers(sh: &Shared, matchers: &[AppMatcher]) {
+    let engine = sh.inner.lock().unwrap().engine.clone();
+    let Some(engine) = engine else { return };
+    let Ok(list) = engine.connections().await else { return };
+    let own = sh.own_exe.clone();
+    for c in list {
+        let hit = matchers.iter().any(|m| {
+            m.matches(&c).is_some() || kill::kill_target(&c.process, &c.process_path, &m.names, &m.roots, &own)
+        });
+        if hit {
+            let _ = engine.delete_connection(&c.id).await;
+        }
+    }
+}
+
+async fn stop_apps(sh: &Shared, matchers: &[AppMatcher], only_new: bool) -> Vec<AppKill> {
+    if matchers.is_empty() {
+        return Vec::new();
+    }
+    let _gate = sh.kill_mu.lock().await;
+    disconnect_matchers(sh, matchers).await;
+    let skip = if only_new { sh.inner.lock().unwrap().reported_pids.clone() } else { HashSet::new() };
+    let specs = specs_of(matchers);
+    let own = sh.own_exe.clone();
+    let grouped = tokio::task::spawn_blocking(move || kill::kill_apps(&specs, &own, &skip)).await.unwrap_or_default();
+    {
+        let mut g = sh.inner.lock().unwrap();
+        for app in &grouped {
+            for o in &app.outcomes {
+                g.reported_pids.insert(o.pid);
+            }
+        }
+    }
+    grouped
+}
+
+fn record_kills(sh: &Shared, app: &str, name: &str, kills: &[KillOutcome]) {
+    if kills.is_empty() {
+        return;
+    }
+    let ok: Vec<String> = kills.iter().filter(|k| k.ok).map(|k| format!("{} (PID {})", k.name, k.pid)).collect();
+    let bad: Vec<String> = kills.iter().filter(|k| !k.ok).map(|k| format!("{} (PID {})：{}", k.name, k.pid, k.reason)).collect();
+    let mut note = String::new();
+    if !ok.is_empty() {
+        note.push_str(&format!("已结束 {}", ok.join("、")));
+    }
+    if !bad.is_empty() {
+        if !note.is_empty() {
+            note.push('；');
+        }
+        note.push_str(&format!("未能结束 {}", bad.join("、")));
+    }
+    sh.push(GuardEvent { level: "system".into(), app: app.into(), app_name: name.into(), note, ..Default::default() });
+}
+
+fn flat_kills(grouped: &[AppKill]) -> Vec<KillOutcome> {
+    grouped.iter().flat_map(|g| g.outcomes.clone()).collect()
 }
 
 fn verify_hosts(cfg: &AppConfig, db: &ProviderDb, from_report: &HashMap<String, Vec<String>>) -> Vec<String> {
@@ -899,9 +1172,17 @@ async fn verify(sh: Arc<Shared>, reason: VerifyReason) {
         g.status.env_problems = problems.clone();
         fresh
     };
+    let was_lock = sh.lockdown();
+    sh.set_lockdown(next_lockdown(was_lock, LockEvent::EnvProblem));
     for p in &new_problems {
         sh.push_system("leak", format!("环境异常：{p}"));
-        sh.notify(&format!("env|{p}"), "NetDect：环境异常", p, true);
+        sh.raise(
+            &format!("env|{p}"),
+            "NetDect：环境异常",
+            p,
+            AlertItem { app_name: "环境".into(), reason: p.clone(), ..Default::default() },
+            false,
+        );
     }
 
     if sh.inner.lock().unwrap().engine.is_none() {
@@ -986,10 +1267,29 @@ async fn verify(sh: Arc<Shared>, reason: VerifyReason) {
         g.status.verify_ok = ok;
         g.status.verify_note = note.clone();
     }
+    let was_lock = sh.lockdown();
+    let lock_event = match ok {
+        Some(false) => LockEvent::VerifyFailed,
+        Some(true) => LockEvent::VerifyPassed,
+        None => LockEvent::Unverified,
+    };
+    sh.set_lockdown(next_lockdown(was_lock, lock_event));
     match (ok, &reason) {
         (Some(false), _) => {
+            let matchers = auto_matchers(&sh).await;
+            let grouped = stop_apps(&sh, &matchers, false).await;
+            for g in &grouped {
+                record_kills(&sh, &g.app, &g.app_name, &g.outcomes);
+            }
+            let kills = flat_kills(&grouped);
             sh.push_system("leak", format!("出口复核失败：{note}"));
-            sh.notify("verify", "NetDect：出口复核失败", &note, true);
+            sh.raise(
+                "verify",
+                "NetDect：出口复核失败",
+                &note,
+                AlertItem { app_name: "出口复核".into(), reason: format!("出口复核失败：{note}"), kills, ..Default::default() },
+                true,
+            );
         }
         (Some(true), VerifyReason::AppStart(app)) => {
             sh.push_system("ok", format!("{app} 启动后复核通过：{note}"));
@@ -1064,5 +1364,18 @@ mod tests {
         assert_eq!(judge("DIRECT", "", &nodes, "1.1.1.1").0, "leak");
         assert_eq!(judge("REJECT-DROP", "", &nodes, "1.1.1.1").0, "blocked");
         assert_eq!(judge("sg", "", &nodes, "1.1.1.1").0, "unverified");
+    }
+
+    #[test]
+    fn lockdown_transitions() {
+        use LockEvent::*;
+        assert!(next_lockdown(false, VerifyFailed));
+        assert!(next_lockdown(false, EngineDown));
+        assert!(!next_lockdown(true, VerifyPassed));
+        assert!(next_lockdown(true, EnvProblem));
+        assert!(next_lockdown(true, Unverified));
+        assert!(!next_lockdown(false, EnvProblem));
+        assert!(!next_lockdown(false, Unverified));
+        assert!(!next_lockdown(false, VerifyPassed));
     }
 }

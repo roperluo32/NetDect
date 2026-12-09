@@ -11,6 +11,7 @@ import type {
   Progress,
   Report,
   StateView,
+  AlertItem,
 } from "./types";
 
 export const api = {
@@ -34,6 +35,11 @@ export const api = {
   guardVerify: () => invoke<void>("guard_verify"),
   guardClear: () => invoke<void>("guard_clear"),
   saveGuardSettings: (settings: GuardCfg) => invoke<StateView>("save_guard_settings", { settings }),
+  setAutoKill: (ids: string[]) => invoke<StateView>("set_auto_kill_apps", { ids }),
+  sendTestNotification: () => invoke<void>("send_test_notification"),
+  alertList: () => invoke<AlertItem[]>("alert_list"),
+  alertKill: (id: number) => invoke<AlertItem>("alert_kill", { id }),
+  onAlertItem: (cb: (item: AlertItem) => void): Promise<UnlistenFn> => listen<AlertItem>("alert-item", (e) => cb(e.payload)),
   onGuardStatus: (cb: (s: GuardStatus) => void): Promise<UnlistenFn> => listen<GuardStatus>("guard-status", (e) => cb(e.payload)),
   onGuardEvent: (cb: (ev: GuardEvent) => void): Promise<UnlistenFn> => listen<GuardEvent>("guard-event", (e) => cb(e.payload)),
   onGuardAlert: (cb: () => void): Promise<UnlistenFn> => listen("guard-alert", () => cb()),

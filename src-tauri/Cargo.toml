@@ -1,6 +1,6 @@
 [package]
 name = "netdect"
-version = "0.1.1"
+version = "0.1.2"
 description = "Detect whether AI app traffic leaves through the selected egress"
 edition = "2021"
 

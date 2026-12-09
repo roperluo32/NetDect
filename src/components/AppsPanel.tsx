@@ -1,12 +1,19 @@
 import { useMemo, useState } from "react";
+import { ask } from "@tauri-apps/plugin-dialog";
 import { formatTime } from "../api";
-import type { StateView } from "../types";
+import type { ProviderView, StateView } from "../types";
 
 interface Props {
   state: StateView;
   disabled: boolean;
   onChange: (ids: string[]) => void;
+  onAutoKill: (ids: string[]) => void;
   onUpdate: () => Promise<unknown>;
+}
+
+function isClaude(p: ProviderView): boolean {
+  if (p.id === "anthropic") return true;
+  return `${p.id} ${p.name} ${p.aliases.join(" ")}`.toLowerCase().includes("claude");
 }
 
 const CATEGORY_LABELS: Record<string, string> = {
@@ -15,13 +22,14 @@ const CATEGORY_LABELS: Record<string, string> = {
   media: "多媒体",
 };
 
-export default function AppsPanel({ state, disabled, onChange, onUpdate }: Props) {
+export default function AppsPanel({ state, disabled, onChange, onAutoKill, onUpdate }: Props) {
   const [query, setQuery] = useState("");
   const [scope, setScope] = useState<"all" | "global" | "cn">("all");
   const [category, setCategory] = useState<string | null>(null);
   const [onlySelected, setOnlySelected] = useState(false);
   const [updating, setUpdating] = useState(false);
   const selected = useMemo(() => new Set(state.selected_apps), [state.selected_apps]);
+  const autoKill = useMemo(() => new Set(state.auto_kill_apps), [state.auto_kill_apps]);
 
   const categories = useMemo(() => {
     const counts = new Map<string, number>();
@@ -50,6 +58,19 @@ export default function AppsPanel({ state, disabled, onChange, onUpdate }: Props
     const next = new Set(selected);
     next.has(id) ? next.delete(id) : next.add(id);
     onChange(state.providers.map((p) => p.id).filter((x) => next.has(x)));
+  };
+
+  const toggleAuto = async (p: ProviderView) => {
+    const on = autoKill.has(p.id);
+    if (!on) {
+      const msg = isClaude(p)
+        ? "打开后，守护发现出口异常时会立即结束该应用的进程。会同时结束正在运行的 Claude Desktop 和所有 Claude Code 命令行会话（含 Orca 执行者），未保存的上下文会丢失。确定打开？"
+        : "打开后，守护发现该应用没走目标出口、出口复核失败或代理中断时，会立即强制结束它的进程，未保存的内容会丢失。确定打开？";
+      if (!(await ask(msg, { title: "自动结束进程", kind: "warning" }))) return;
+    }
+    const next = new Set(autoKill);
+    on ? next.delete(p.id) : next.add(p.id);
+    onAutoKill(state.providers.map((x) => x.id).filter((id) => next.has(id)));
   };
 
   return (
@@ -88,14 +109,18 @@ export default function AppsPanel({ state, disabled, onChange, onUpdate }: Props
       <div className="panel-body">
         {list.length === 0 && <div className="empty">没有匹配的应用</div>}
         {list.map((p) => (
-          <label key={p.id} className="app-row">
-            <input type="checkbox" checked={selected.has(p.id)} disabled={disabled} onChange={() => toggle(p.id)} />
-            <div>
+          <div key={p.id} className="app-row">
+            <input type="checkbox" checked={selected.has(p.id)} disabled={disabled} onChange={() => toggle(p.id)} title="参与检测和守护" />
+            <label className="kill-toggle" title="出口异常时自动结束这个应用的进程">
+              <input type="checkbox" checked={autoKill.has(p.id)} disabled={disabled} onChange={() => toggleAuto(p)} />
+              结束
+            </label>
+            <div className="app-main" onClick={() => !disabled && toggle(p.id)}>
               <div className="title">{p.name}</div>
               {p.description && <div className="desc">{p.description}</div>}
             </div>
             <span className="count">{p.rule_count} 条</span>
-          </label>
+          </div>
         ))}
       </div>
       <div className="panel-foot">

@@ -1,3 +1,4 @@
+pub mod alert;
 pub mod checker;
 pub mod config;
 pub mod discovery;
@@ -5,6 +6,7 @@ pub mod engine;
 pub mod env_check;
 pub mod exits;
 pub mod guard;
+pub mod kill;
 pub mod net;
 pub mod probe;
 pub mod providers;
@@ -22,6 +24,7 @@ use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_notification::NotificationExt;
 
 use config::{AppConfig, EngineCfg, ExitCfg, GuardCfg, ProbeCfg};
+use alert::AlertItem;
 use guard::{Guard, GuardEvent, GuardHooks, GuardSnapshot, GuardStatus};
 use providers::ProviderDb;
 
@@ -66,6 +69,7 @@ struct StateView {
     exits: Vec<ExitView>,
     target_exit: Option<String>,
     selected_apps: Vec<String>,
+    auto_kill_apps: Vec<String>,
     engine: EngineCfg,
     probe: ProbeCfg,
     guard: GuardCfg,
@@ -87,6 +91,7 @@ fn view(state: &AppState) -> StateView {
             .collect(),
         target_exit: cfg.target_exit.clone(),
         selected_apps: cfg.selected_apps.clone(),
+        auto_kill_apps: cfg.auto_kill_apps.clone(),
         engine: cfg.engine.clone(),
         probe: cfg.probe.clone(),
         guard: cfg.guard.clone(),
@@ -301,8 +306,57 @@ async fn run_check(app: tauri::AppHandle, state: State<'_, AppState>, guard: Sta
     if let Ok(r) = &result {
         *state.last_report.lock().unwrap() = Some(r.clone());
         guard.learn_from_report(r);
+        present_check_alerts(&app, &state, r);
     }
     result
+}
+
+fn present_check_alerts(app: &AppHandle, state: &AppState, report: &checker::Report) {
+    if report.cancelled {
+        return;
+    }
+    let mut n = 0usize;
+    for a in &report.apps {
+        let bad: Vec<_> = a.items.iter().filter(|i| i.status == "fail").collect();
+        if bad.is_empty() {
+            continue;
+        }
+        n += 1;
+        let targets: Vec<String> = bad
+            .iter()
+            .map(|i| if i.probe.is_empty() { i.target.clone() } else { i.probe.clone() })
+            .take(4)
+            .collect();
+        let mut nodes: Vec<String> = bad.iter().filter_map(|i| i.node.clone()).filter(|s| !s.is_empty()).collect();
+        nodes.sort();
+        nodes.dedup();
+        let reason = bad
+            .iter()
+            .take(3)
+            .map(|i| if i.note.is_empty() { format!("{} 没有走目标出口", i.target) } else { i.note.clone() })
+            .collect::<Vec<_>>()
+            .join("；");
+        alert::push(
+            app,
+            AlertItem {
+                app: a.id.clone(),
+                app_name: a.name.clone(),
+                target: targets.join("、"),
+                node: nodes.join("、"),
+                reason,
+                manual_kill: true,
+                ..Default::default()
+            },
+        );
+    }
+    if n > 0 && state.config.lock().unwrap().guard.notify {
+        let _ = app
+            .notification()
+            .builder()
+            .title("NetDect：检测发现出口异常")
+            .body(format!("{n} 个应用没有走目标出口"))
+            .show();
+    }
 }
 
 #[tauri::command]
@@ -340,9 +394,12 @@ impl GuardHooks for TauriHooks {
     fn notify(&self, title: &str, body: &str, alert: bool) {
         let _ = self.app.notification().builder().title(title).body(body).show();
         if alert {
-            tray::bring_to_front(&self.app);
             let _ = self.app.emit("guard-alert", ());
         }
+    }
+
+    fn alert(&self, item: &AlertItem) {
+        alert::push(&self.app, item.clone());
     }
 }
 
@@ -386,6 +443,48 @@ fn guard_clear(guard: State<'_, Guard>) {
 }
 
 #[tauri::command]
+fn set_auto_kill_apps(state: State<'_, AppState>, ids: Vec<String>) -> Result<StateView, String> {
+    {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.auto_kill_apps = ids;
+        state.save(&cfg)?;
+    }
+    Ok(view(&state))
+}
+
+#[tauri::command]
+fn send_test_notification(app: AppHandle) -> Result<(), String> {
+    app.notification()
+        .builder()
+        .title("NetDect 测试通知")
+        .body("这是一条测试通知。")
+        .show()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn alert_list(app: AppHandle) -> Vec<AlertItem> {
+    alert::list(&app)
+}
+
+#[tauri::command]
+async fn alert_kill(app: AppHandle, guard: State<'_, Guard>, id: u64) -> Result<AlertItem, String> {
+    let mut item = alert::get(&app, id).ok_or("告警不存在")?;
+    if item.app.is_empty() {
+        return Err("这条告警没有对应的应用".into());
+    }
+    let kills = guard.kill_app(&item.app).await;
+    if kills.is_empty() {
+        item.kill_note = "没有找到该应用正在运行的进程".into();
+    } else {
+        item.kill_note.clear();
+    }
+    item.kills = kills;
+    alert::update(&app, item.clone());
+    Ok(item)
+}
+
+#[tauri::command]
 fn save_guard_settings(app: AppHandle, state: State<'_, AppState>, settings: GuardCfg) -> Result<StateView, String> {
     let autolaunch = app.autolaunch();
     let enabled = autolaunch.is_enabled().unwrap_or(false);
@@ -413,6 +512,7 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             let config_path = config::config_file(&cfg_dir);
             let providers_cache = data_dir.join("providers.json");
+            app.manage(alert::AlertLog::default());
             let cfg = Arc::new(Mutex::new(AppConfig::load(&config_path)));
             let db = Arc::new(Mutex::new(providers::load(&providers_cache)));
             let guard = Guard::new(cfg.clone(), db.clone(), Arc::new(TauriHooks { app: app.handle().clone() }));
@@ -445,6 +545,9 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.app_handle();
                 let to_tray = app.state::<AppState>().config.lock().unwrap().guard.close_to_tray;
@@ -473,7 +576,11 @@ pub fn run() {
             guard_stop,
             guard_verify,
             guard_clear,
-            save_guard_settings
+            save_guard_settings,
+            set_auto_kill_apps,
+            send_test_notification,
+            alert_list,
+            alert_kill
         ])
         .run(tauri::generate_context!())
         .expect("error while running NetDect");

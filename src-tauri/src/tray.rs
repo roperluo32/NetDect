@@ -61,6 +61,7 @@ pub fn show_main(app: &AppHandle) {
 /// Raises the main window above other apps even when another app has focus.
 /// Windows refuses plain focus requests from background processes, so the
 /// window briefly goes always-on-top to get in front.
+#[allow(dead_code)]
 pub fn bring_to_front(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();

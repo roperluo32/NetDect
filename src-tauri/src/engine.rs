@@ -108,7 +108,13 @@ fn json_port(v: &serde_json::Value) -> u16 {
 
 impl Engine {
     pub async fn get(&self, path: &str) -> Result<String, String> {
-        request(&self.transport, &self.secret, path).await
+        request(&self.transport, &self.secret, "GET", path).await
+    }
+
+    /// Drops one live connection. Mihomo / Clash: `DELETE /connections/{id}`.
+    pub async fn delete_connection(&self, id: &str) -> Result<(), String> {
+        let path = format!("/connections/{}", path_escape(id));
+        request(&self.transport, &self.secret, "DELETE", &path).await.map(|_| ())
     }
 
     pub async fn connections(&self) -> Result<Vec<Conn>, String> {
@@ -170,7 +176,18 @@ impl Engine {
     }
 }
 
-async fn request(t: &Transport, secret: &str, path: &str) -> Result<String, String> {
+fn path_escape(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+async fn request(t: &Transport, secret: &str, method: &str, path: &str) -> Result<String, String> {
     let fut = async {
         match t {
             Transport::Http(base) => {
@@ -179,7 +196,11 @@ async fn request(t: &Transport, secret: &str, path: &str) -> Result<String, Stri
                     .timeout(Duration::from_secs(4))
                     .build()
                     .map_err(|e| e.to_string())?;
-                let mut req = client.get(format!("{}{}", base.trim_end_matches('/'), path));
+                let http_method = match method {
+                    "DELETE" => reqwest::Method::DELETE,
+                    _ => reqwest::Method::GET,
+                };
+                let mut req = client.request(http_method, format!("{}{}", base.trim_end_matches('/'), path));
                 if !secret.is_empty() {
                     req = req.bearer_auth(secret);
                 }
@@ -191,8 +212,8 @@ async fn request(t: &Transport, secret: &str, path: &str) -> Result<String, Stri
                 }
                 Ok(text)
             }
-            Transport::Pipe(name) => pipe_request(name, secret, path).await,
-            Transport::Unix(p) => unix_request(p, secret, path).await,
+            Transport::Pipe(name) => pipe_request(name, secret, method, path).await,
+            Transport::Unix(p) => unix_request(p, secret, method, path).await,
         }
     };
     tokio::time::timeout(Duration::from_secs(5), fut)
@@ -201,8 +222,8 @@ async fn request(t: &Transport, secret: &str, path: &str) -> Result<String, Stri
 }
 
 /// HTTP/1.0 over an arbitrary stream; HTTP/1.0 keeps Go's server from chunking.
-async fn raw_http<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, secret: &str, path: &str) -> Result<String, String> {
-    let mut req = format!("GET {path} HTTP/1.0\r\nHost: localhost\r\n");
+async fn raw_http<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, secret: &str, method: &str, path: &str) -> Result<String, String> {
+    let mut req = format!("{method} {path} HTTP/1.0\r\nHost: localhost\r\n");
     if !secret.is_empty() {
         req.push_str(&format!("Authorization: Bearer {secret}\r\n"));
     }
@@ -218,7 +239,7 @@ async fn raw_http<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, secret: &str, pa
 }
 
 #[cfg(windows)]
-async fn pipe_request(name: &str, secret: &str, path: &str) -> Result<String, String> {
+async fn pipe_request(name: &str, secret: &str, method: &str, path: &str) -> Result<String, String> {
     use tokio::net::windows::named_pipe::ClientOptions;
     const ERROR_PIPE_BUSY: i32 = 231;
     let full = if name.starts_with(r"\\") { name.to_string() } else { format!(r"\\.\pipe\{name}") };
@@ -232,22 +253,22 @@ async fn pipe_request(name: &str, secret: &str, path: &str) -> Result<String, St
             Err(e) => return Err(format!("打开命名管道失败: {e}")),
         }
     };
-    raw_http(&mut client, secret, path).await
+    raw_http(&mut client, secret, method, path).await
 }
 
 #[cfg(not(windows))]
-async fn pipe_request(_: &str, _: &str, _: &str) -> Result<String, String> {
+async fn pipe_request(_: &str, _: &str, _: &str, _: &str) -> Result<String, String> {
     Err("命名管道仅支持 Windows".into())
 }
 
 #[cfg(unix)]
-async fn unix_request(p: &str, secret: &str, path: &str) -> Result<String, String> {
+async fn unix_request(p: &str, secret: &str, method: &str, path: &str) -> Result<String, String> {
     let mut s = tokio::net::UnixStream::connect(p).await.map_err(|e| format!("连接 Unix socket 失败: {e}"))?;
-    raw_http(&mut s, secret, path).await
+    raw_http(&mut s, secret, method, path).await
 }
 
 #[cfg(not(unix))]
-async fn unix_request(_: &str, _: &str, _: &str) -> Result<String, String> {
+async fn unix_request(_: &str, _: &str, _: &str, _: &str) -> Result<String, String> {
     Err("Unix socket 仅支持 macOS / Linux".into())
 }
 
@@ -364,7 +385,7 @@ pub async fn connect(cfg: &EngineCfg) -> Result<Engine, String> {
     }
     let mut errors = Vec::new();
     for (t, secret) in candidates {
-        match request(&t, &secret, "/version").await {
+        match request(&t, &secret, "GET", "/version").await {
             Ok(body) => {
                 let version = serde_json::from_str::<serde_json::Value>(&body)
                     .ok()
@@ -379,5 +400,16 @@ pub async fn connect(cfg: &EngineCfg) -> Result<Engine, String> {
         Err("没有找到代理软件 API".into())
     } else {
         Err(errors.join("；"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_escape;
+
+    #[test]
+    fn escapes_connection_id() {
+        assert_eq!(path_escape("abc-1.2_3~"), "abc-1.2_3~");
+        assert_eq!(path_escape("a b/c"), "a%20b%2Fc");
     }
 }

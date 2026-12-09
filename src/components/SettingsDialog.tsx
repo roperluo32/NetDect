@@ -28,6 +28,8 @@ export default function SettingsDialog({ state, onClose, onSave }: Props) {
   );
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [noticeHint, setNoticeHint] = useState<string | null>(null);
+  const [noticing, setNoticing] = useState(false);
 
   const test = async () => {
     setTesting(true);
@@ -142,7 +144,35 @@ export default function SettingsDialog({ state, onClose, onSave }: Props) {
             </label>
           </div>
           <span className="hint">轮询越快越不容易漏掉短连接；复核每次会实际访问几个所选应用的域名。</span>
-          {flag("notify", "发现泄漏或出口异常时弹出系统通知，并把 NetDect 窗口切到前台")}
+          {flag("notify", "发现泄漏或出口异常时发送系统通知")}
+          <span className="hint">告警详情会在置顶小窗里列出，需要手动关闭。</span>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <button
+              className="btn small"
+              disabled={noticing}
+              onClick={async () => {
+                setNoticing(true);
+                setNoticeHint(null);
+                try {
+                  await api.sendTestNotification();
+                } catch (e) {
+                  setNoticeHint(errorText(e));
+                  setNoticing(false);
+                  return;
+                }
+                const mac = state.platform === "macos";
+                setNoticeHint(
+                  mac
+                    ? "没看到通知的话，检查系统设置→通知 中 NetDect 是否允许通知，以及专注模式。"
+                    : "没看到通知的话，检查 Windows 设置→系统→通知 中 NetDect 是否开启，以及专注助手/勿扰。",
+                );
+                setNoticing(false);
+              }}
+            >
+              {noticing ? "发送中…" : "发送测试通知"}
+            </button>
+            {noticeHint && <span className="hint">{noticeHint}</span>}
+          </div>
           {flag("verify_on_app_start", "所选应用启动时立即复核出口并通知结果")}
           {flag("close_to_tray", "守护开启时，关闭窗口改为最小化到托盘")}
           {flag("start_on_launch", "打开 NetDect 时自动开启守护")}

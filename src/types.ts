@@ -91,10 +91,32 @@ export interface ProviderView {
   rule_count: number;
 }
 
+export interface KillOutcome {
+  pid: number;
+  name: string;
+  ok: boolean;
+  reason: string;
+}
+
+export interface AlertItem {
+  id: number;
+  time: number;
+  app: string;
+  app_name: string;
+  process: string;
+  target: string;
+  node: string;
+  reason: string;
+  kills: KillOutcome[];
+  manual_kill: boolean;
+  kill_note: string;
+}
+
 export interface StateView {
   exits: ExitView[];
   target_exit: string | null;
   selected_apps: string[];
+  auto_kill_apps: string[];
   engine: EngineCfg;
   probe: ProbeCfg;
   guard: GuardCfg;

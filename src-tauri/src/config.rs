@@ -101,6 +101,8 @@ pub struct AppConfig {
     pub guard: GuardCfg,
     /// Extra install locations per provider id, merged with the built-in table.
     pub extra_process_paths: HashMap<String, Vec<String>>,
+    /// Provider ids whose processes are force-stopped when the guard sees a bad exit.
+    pub auto_kill_apps: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -113,6 +115,7 @@ impl Default for AppConfig {
             probe: ProbeCfg::default(),
             guard: GuardCfg::default(),
             extra_process_paths: HashMap::new(),
+            auto_kill_apps: Vec::new(),
         }
     }
 }
